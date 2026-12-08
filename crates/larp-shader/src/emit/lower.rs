@@ -681,6 +681,8 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// The invocation-wide loop-pass counter, allocated only when a total budget is enabled.
+    budget: Option<V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -3075,6 +3077,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            budget: None,
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -14822,7 +14825,30 @@ impl<'a> Lower<'a> {
             named => named,
         };
         let limit = self.s.m.i32(limit);
-        let over = self.s.m.cmp(c, p, next, limit);
+        let mut over = self.s.m.cmp(c, p, next, limit);
+        // One counter for all loops in this invocation prevents nested loop limits from
+        // multiplying. `p` selects whether `over` means continue (IULT) or stop (IUGE).
+        if let Some(budget) = super::loop_budget() {
+            let total = match self.budget {
+                Some(g) => g,
+                None => {
+                    let zero = self.s.m.i32(0);
+                    let g = self.s.m.private_lane_pair_global("loop_budget", zero);
+                    self.budget = Some(g);
+                    g
+                }
+            };
+            let was = self.s.m.load(c, total);
+            let now = self.s.m.bin(c, Bin::Add, was, one);
+            self.s.m.store(c, total, now);
+            let cap = self.s.m.i32(budget);
+            let spent = self.s.m.cmp(c, p, now, cap);
+            over = if p == pred::IULT {
+                self.s.m.bin(c, Bin::And, over, spent)
+            } else {
+                self.s.m.bin(c, Bin::Or, over, spent)
+            };
+        }
         if super::loop_report() {
             // The loop report: the lanes the limit stops here say which
             // program and loop, in a block only they run. The back edge
@@ -15440,7 +15466,11 @@ mod int_image_load_tests {
         ]
     }
 
-    fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+    fn emit_image_load_cs_with_wave64(
+        load: [u32; 2],
+        body: &[u32],
+        wave64: bool,
+    ) -> Vec<u8> {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -15457,7 +15487,7 @@ mod int_image_load_tests {
 
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 8,
             layout: vec![
                 RootParam {
@@ -15509,7 +15539,7 @@ mod int_image_load_tests {
             ],
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 7 << 1,
-                threads: [1, 1, 1],
+                threads: [if wave64 { 64 } else { 1 }, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -15531,6 +15561,10 @@ mod int_image_load_tests {
         })
         .expect("lower");
         lowered.dxil
+    }
+
+    fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+        emit_image_load_cs_with_wave64(load, body, false)
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
@@ -15862,6 +15896,86 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn nested_loops_share_one_invocation_budget_global() {
+        let previous = super::super::set_test_loop_budget(Some(65_536));
+        // Two nested loops, each with a conditional exit and a back edge.
+        // The inner back edge targets word 2; the outer back edge targets word 1.
+        let body = [
+            0xBF80_0000, // s_nop 0: keep the outer loop header off program entry
+            0xBF06_0100, // s_cmp_eq_u32 s0, s1: dynamic root-constant condition
+            0xBF06_0100, // s_cmp_eq_u32 s0, s1: inner-loop condition
+            0xBF84_0001, // s_cbranch_scc0 +1: leave the inner loop
+            0xBF82_FFFD, // s_branch -3: inner back edge to word 2
+            0xBF06_0100, // s_cmp_eq_u32 s0, s1: outer-loop exit condition
+            0xBF84_0001, // s_cbranch_scc0 +1: leave the outer loop
+            0xBF82_FFF9, // s_branch -7: outer back edge to word 1
+        ];
+        let mut code = Vec::new();
+        for word in body.into_iter().chain([S_ENDPGM]) {
+            code.extend_from_slice(&word.to_le_bytes());
+        }
+        let program = ir::build(&code, false, 8).expect("nested-loop IR");
+        let back_edges = program
+            .blocks
+            .iter()
+            .map(|block| {
+                let targets = match block.exit {
+                    ir::Exit::Jump(to) => vec![to],
+                    ir::Exit::Branch { taken, not_taken } => vec![taken, not_taken],
+                    ir::Exit::End | ir::Exit::Indirect => Vec::new(),
+                };
+                targets
+                    .into_iter()
+                    .filter(|&to| program.blocks[to].offset <= block.offset)
+                    .count()
+            })
+            .sum::<usize>();
+        assert_eq!(back_edges, 2, "expected two nested CFG back edges: {:#?}", program.blocks);
+
+        let dxil = emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body);
+        super::super::set_test_loop_budget(previous);
+
+        let names = dxil_names(&dxil);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.as_str() == "loop_budget")
+                .count(),
+            1,
+            "nested loops must share one invocation-private counter: {names:?}"
+        );
+    }
+
+    #[test]
+    fn nested_loop_budget_preserves_wave64_lane_pairing() {
+        let previous = super::super::set_test_loop_budget(Some(65_536));
+        let body = [
+            0xBF80_0000, // s_nop 0: keep the outer loop header off program entry
+            0xBF06_0100, // s_cmp_eq_u32 s0, s1: dynamic root-constant condition
+            0xBF06_0100, // s_cmp_eq_u32 s0, s1: inner-loop condition
+            0xBF84_0001, // s_cbranch_scc0 +1: leave the inner loop
+            0xBF82_FFFD, // s_branch -3: inner back edge to word 2
+            0xBF06_0100, // s_cmp_eq_u32 s0, s1: outer-loop exit condition
+            0xBF84_0001, // s_cbranch_scc0 +1: leave the outer loop
+            0xBF82_FFF9, // s_branch -7: outer back edge to word 1
+        ];
+        let dxil = super::with_lane_pairs(|| {
+            emit_image_load_cs_with_wave64(image_load_2d(5, 1, 16, 1), &body, true)
+        });
+        super::super::set_test_loop_budget(previous);
+
+        let names = dxil_names(&dxil);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.as_str() == "loop_budget")
+                .count(),
+            1,
+            "lane-paired wave64 shaders must retain one shared loop-budget counter: {names:?}"
+        );
     }
 }
 
