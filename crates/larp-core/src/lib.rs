@@ -10,6 +10,8 @@ pub mod config;
 pub mod i18n;
 pub mod logging;
 pub mod pad;
+#[cfg(test)]
+mod placeholders;
 pub mod policy;
 pub mod runinfo;
 pub mod switch;
