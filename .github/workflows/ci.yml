@@ -62,6 +62,11 @@ jobs:
           "
           fi
 
+      - name: Check Markdown for XML-forbidden control characters
+        run: |
+          (cd tools/markdown-xml && python3 -m unittest)
+          python3 tools/markdown-xml/check_markdown_xml.py
+
       - name: Block committed binaries and archives in PRs
         if: github.event_name == 'pull_request'
         run: |
