@@ -215,3 +215,5 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+#[cfg(test)]
+mod burst_bench;
