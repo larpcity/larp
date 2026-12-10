@@ -719,6 +719,9 @@ struct Lower<'a> {
     /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
+    /// By console block: it lies on a cycle of the control flow
+    /// ([`Self::in_loop`]).
+    looped: HashMap<usize, bool>,
     quad_live_on: HashSet<Value>,
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
@@ -2349,6 +2352,33 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host GPU is AMD's and runs under Wine; see [`set_host_amd_on_wine`].
+static HOST_AMD_ON_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_amd_on_wine`] as given, whatever
+    /// [`set_host_amd_on_wine`] said.
+    pub(super) static TEST_HOST_AMD_ON_WINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU is AMD's (vendor 0x1002) and the process runs under Wine, where
+/// Mesa's compiler folds the open-coded `fmulz` form of a legacy product
+/// ([`Lower::legacy_mul`]). AMD's Windows compiler does not (#5294). Unknown (no device, as
+/// in `larp translate` without pipelines): false, the form before.
+pub fn set_host_amd_on_wine(amd_on_wine: bool) {
+    HOST_AMD_ON_WINE.store(amd_on_wine, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is AMD's under Wine ([`set_host_amd_on_wine`]).
+pub fn host_amd_on_wine() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_AMD_ON_WINE.get() {
+        return on;
+    }
+    HOST_AMD_ON_WINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
 /// GPUs read their rows as before.
@@ -2565,6 +2595,21 @@ pub fn host_uses_wave32() -> bool {
         return wave32;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+/// Whether the host's waves are not of 32 lanes (AMD's are of 64; not yet
+/// known, as in `larp translate` without a device, counts as 64), whatever
+/// lane pairing makes of them. The constant-read changes measured only on
+/// waves of 64 (RADV) apply there alone: [`Lower::shifted`]'s skipped wrap
+/// check, [`Lower::raw_dwords`]' groups of four, [`Lower::helper_reads_own`]
+/// outside loops and `Shader::bound`. Waves of 32 (NVIDIA, Intel) keep the
+/// translation they had until those are measured there.
+pub fn host_waves_of_64() -> bool {
+    #[cfg(test)]
+    if let Some(wave32) = TEST_HOST_WAVE32.get() {
+        return !wave32;
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) != 32
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -3171,6 +3216,7 @@ impl<'a> Lower<'a> {
             meets: Vec::new(),
             every: &fixed.every,
             quad_live: HashMap::new(),
+            looped: HashMap::new(),
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
@@ -5505,8 +5551,29 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        // AMD under Wine (Mesa, waves of 64): `(b == 0 ? 0 : a) × (a == 0 ? 0 : b)`, the form
+        // Mesa's `nir_opt_algebraic` folds into one `fmulz`
+        // (`v_mul_dx9_zero_f32`), and with a constant factor `a × (a == 0 ?
+        // 0 : k)`; it folds only part of the select of the product. RADV,
+        // 765 pixel programs: -5.9% code, -16% SGPR spills; 50 compute
+        // programs -4.6%. A -0 factor times a non-zero one may give -0
+        // where the console gives +0: Mesa itself makes `fmulz` by a finite
+        // non-zero constant a plain product, and a driver that does not fold
+        // the form multiplies the zero as it is. AMD's Windows compiler does not fold it
+        // and gives more selects than the form below (RGA, gfx1030; #5294).
+        if host_waves_of_64() && host_amd_on_wine() {
+            let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+            let a2 = if self.s.m.float_k(b).is_some() {
+                a
+            } else {
+                let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+                self.s.m.select(c, bz, zero, a)
+            };
+            let b2 = self.s.m.select(c, az, zero, b);
+            return self.s.m.bin(c, Bin::Mul, a2, b2);
+        }
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
         // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
         // check only the non-constant factor when one factor is a finite non-zero constant;
         // for two dynamic operands fall through to the 2-compare baseline instead of emitting
@@ -6876,6 +6943,29 @@ impl<'a> Lower<'a> {
         Ok(q)
     }
 
+    /// Whether console block `b` lies on a cycle of the control flow: it
+    /// reaches itself through its predecessors (found once per block asked).
+    fn in_loop(&mut self, b: usize) -> bool {
+        if let Some(&found) = self.looped.get(&b) {
+            return found;
+        }
+        let blocks = &self.x.p.blocks;
+        let mut seen = vec![false; blocks.len()];
+        let mut work: Vec<usize> = blocks[b].preds.clone();
+        let mut found = false;
+        while let Some(q) = work.pop() {
+            if q == b {
+                found = true;
+                break;
+            }
+            if !std::mem::replace(&mut seen[q], true) {
+                work.extend(&blocks[q].preds);
+            }
+        }
+        self.looped.insert(b, found);
+        found
+    }
+
     /// [from larp/main 9d5ce7a8] `v_readfirstlane_b32`'s result `first` of `own` in a pixel
     /// shader: a helper lane takes its own value instead.
     ///
@@ -6886,8 +6976,13 @@ impl<'a> Lower<'a> {
     /// runs to [`LOOP_LIMIT`] in every such lane: draws of 0.3 to 1.3 s each, then DEVICE_HUNG.
     /// With its own value a helper lane matches in the first pass and leaves; what a helper lane
     /// computes only feeds derivatives, and its stores are dropped.
+    ///
+    /// Only inside a loop: elsewhere no lane waits on a match, and the first
+    /// lane's value, the same in every lane as on the console, keeps what
+    /// is computed from it uniform for the host compiler (an offset of
+    /// constants read through it stays a scalar load, not a load per lane).
     fn helper_reads_own(&mut self, own: V, first: V) -> V {
-        if !self.s.pixel {
+        if !self.s.pixel || (host_waves_of_64() && !self.in_loop(self.cur_ir)) {
             return first;
         }
         let c = self.cur;
@@ -8532,29 +8627,8 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let raw: Vec<(V, V)> =
+                self.raw_dwords(h, addr, count, shift).into_iter().map(|x| (x, zero)).collect();
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -8577,25 +8651,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            for (k, x) in self.raw_dwords(h, addr, count, shift).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -9815,6 +9871,8 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
+        // (The host keeps a table's constants below `CONSTANTS_REACH`.)
+        self.s.bounded.insert(at);
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
@@ -10104,7 +10162,11 @@ impl<'a> Lower<'a> {
         }
         let (in_heap, _, offset) = self.in_heap(index);
         let shift = self.shift_at(index);
-        self.s.m.select(self.cur, in_heap, offset, shift)
+        let v = self.s.m.select(self.cur, in_heap, offset, shift);
+        // (An offset in the heap view lies below `CONSTANTS_REACH`: the host
+        // names only bytes within that view, `HostHeap::heap_view`.)
+        self.s.shifts.insert(v);
+        v
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -10131,7 +10193,45 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let v = self.as_int(f);
+        // (The host's shifts are 0, 4, 8 or 12.)
+        self.s.shifts.insert(v);
+        v
+    }
+
+    /// The `count` dwords from byte `addr` of raw buffer `h` (through a view
+    /// that begins `shift` bytes early, [`Self::view_shift`]), in the
+    /// current block: a load of up to four dwords at a time, as the console
+    /// code reads them in one, not one per dword, which the host compiler
+    /// does not merge again (each dword's offset is bounded on its own).
+    fn raw_dwords(&mut self, h: V, addr: V, count: u32, shift: Option<V>) -> Vec<V> {
+        let c = self.cur;
+        let mut out = Vec::new();
+        let group = if host_waves_of_64() { 4 } else { 1 };
+        for first in (0..count).step_by(group as usize) {
+            let n = (count - first).min(group);
+            let off = self.s.m.i32(4 * first);
+            let a = self.s.m.bin(c, Bin::Add, addr, off);
+            let a = match shift {
+                Some(shift) => self.shifted(a, shift),
+                None => a,
+            };
+            let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for k in 0..n {
+                let x = self.s.m.extract(c, r, k);
+                out.push(self.as_int(x));
+            }
+        }
+        out
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
@@ -10141,6 +10241,19 @@ impl<'a> Lower<'a> {
     /// not wrap onto the bytes the host's view has before the console's.
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
+        // A constant offset below 2^16 on a host shift cannot wrap. Not in
+        // compute programs: there the sum's terms, kept apart, stay live
+        // longer, and the scalar registers spill (measured on RADV: +15%
+        // spills over 50 programs; pixel programs lose 2% of their code).
+        if let Some(k) = self.s.m.int_sum(off)
+            && k < 1 << 16
+            && self.s.threads.is_none()
+            && self.s.shifts.contains(&shift)
+            && host_waves_of_64()
+        {
+            let k = self.s.m.i32(k);
+            return self.s.m.bin(c, Bin::Add, shift, k);
+        }
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
