@@ -112,6 +112,11 @@ jobs:
           print('Supply-chain and Trojan-Source security guard passed.')
           PY
 
+      - name: Test the Python tools
+        run: |
+          git ls-files -z 'tools/**/test_*.py' | xargs -0 -r dirname -z | sort -zu |
+            xargs -0 -r -n1 -t python3 -m unittest discover -s
+
   windows-build-test:
     name: Windows Build & Tests
     needs: hygiene
