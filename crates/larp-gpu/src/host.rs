@@ -3490,6 +3490,8 @@ fn create() -> windows::core::Result<Host> {
         let nvidia = vendor == Some(0x10de);
         let amd = vendor == Some(0x1002);
         larp_shader::emit::set_host_nvidia(nvidia);
+        // AMD under Wine (RADV): the load forms measured there.
+        larp_shader::emit::set_host_amd_on_wine(amd && on_wine());
         let ps_keep_waterfall_default =
             ps_keep_waterfall_default_for(amd, on_wine(), barycentrics_supported(&device) == Some(false));
         larp_shader::emit::set_ps_keep_waterfall_default(ps_keep_waterfall_default);
@@ -14997,7 +14999,7 @@ unsafe extern "system" {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
