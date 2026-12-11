@@ -17766,8 +17766,20 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
+        // Passing `pause_idle_active()` as `plain` only tells `dlssfg::present`
+        // to step aside (`aside()`, no readback); `read_now` stays untouched for
+        // `late()` and capture readbacks below.
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                read_now || crate::frame::pause_idle_active(),
+            )
         {
             p.meter.frame(p.hwnd);
             return Some(false);
