@@ -629,6 +629,32 @@ fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
 
 #[cfg(test)]
 #[test]
+fn formula_operation_synchronizes_each_same_round_operation() {
+    let source =
+        include_str!("../../../shaders/replace/0aa7934094794dbf.compute.hlsl").replace("\r\n", "\n");
+    assert!(source.contains("InterlockedMax(sharedMaxOperations, operations)"));
+    assert!(source.contains("for (uint i = 0; i < sharedMaxOperations; ++i)"));
+    let loop_body = source
+        .split_once("for (uint i = 0; i < sharedMaxOperations; ++i)")
+        .expect("uniform operation loop")
+        .1;
+    let operand_read = loop_body
+        .find("xWord = readWork(workspace, workBase, first);")
+        .expect("operand read is staged");
+    let barrier = loop_body
+        .find("AllMemoryBarrierWithGroupSync();")
+        .expect("read-before-write barrier");
+    let shared_write = loop_body
+        .find("workspace[workBase + index] = value;")
+        .expect("shared write is staged after the read barrier");
+    assert!(
+        operand_read < barrier && barrier < shared_write,
+        "every lane must finish same-slot operand reads before any lane writes"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
     let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
     let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);
