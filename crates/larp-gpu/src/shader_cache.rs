@@ -93,6 +93,10 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And a host without inline ray queries (`crate::rt::inline_rt`), whose programs keep
+        // their walks and miss every node: hashed only then, so the translations a host with
+        // them cached stay its own.
+        hash_inline_rt(&mut hash, larp_shader::emit::host_inline_rt());
         // And whether pixel shaders keep the console's own waterfall loops (Windows RDNA 1),
         // separating enabled vs. disabled translations within the same build (even when
         // `LARP_PS_KEEP_WATERFALL` is unset and resolved from the host default). Adding
@@ -127,6 +131,14 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// Whether the host has inline ray queries, into the build key: hashed only without them, so
+/// the translations a host with them cached stay its own.
+pub(crate) fn hash_inline_rt(hash: &mut blake3::Hasher, inline_rt: bool) {
+    if !inline_rt {
+        hash.update(b"no host inline ray queries");
+    }
 }
 
 /// The translation of a console shader container, from the cache when
