@@ -910,7 +910,12 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with(|_| {})
+    }
+
+    /// As `finish`, observing the cleaned module before exits are joined.
+    pub(super) fn finish_with(mut self, inspect: impl FnOnce(&Self)) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -933,6 +938,7 @@ impl Shader {
                 }
             }
         }
+        inspect(&self);
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
         let pixel = self.program_kind().1 == 0;
