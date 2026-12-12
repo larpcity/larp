@@ -157,6 +157,9 @@ pub fn run(
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=nintendo|switch|switch-pro: force Nintendo labels
     //   LARP_PROMPTS=xbox|pad: keep stock Xbox prompts
+    // Key caps, whenever they are shown, are drawn from the icon set
+    // LARP_PROMPT_ICONS names (a set of crates/larp-game/assets/prompts, or
+    // `classic`), chosen once at start.
     {
         use larp_game::prompts::Style;
         let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
@@ -188,12 +191,16 @@ pub fn run(
             })
         };
         if let Some((styles, pick, label)) = plan {
-            if styles.contains(&Style::KeyCaps)
-                && larp_hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                larp_game::prompts::use_bound_keys(
-                    larp_hle::modules::gameinput::mouse::bound_keys(),
+            if styles.contains(&Style::KeyCaps) {
+                let set = larp_game::prompts::use_icon_set(
+                    std::env::var_os("LARP_PROMPT_ICONS").as_deref(),
                 );
+                println!("prompts        icon set: {}", set.unwrap_or("classic"));
+                if larp_hle::modules::gameinput::mouse::mnk_enabled() {
+                    larp_game::prompts::use_bound_keys(
+                        larp_hle::modules::gameinput::mouse::bound_keys(),
+                    );
+                }
             }
 
             if let Some(b) = build {
@@ -1056,7 +1063,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1067,6 +1074,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "playstation" => Some("playstation"),
             "nintendo" => Some("nintendo"),
             "keys" => Some("keys"),
+            _ => None,
+        }),
+        ("prompt_icons", "LARP_PROMPT_ICONS", |v| match v {
+            "hud" => Some("hud"),
             _ => None,
         }),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
