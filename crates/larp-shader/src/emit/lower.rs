@@ -12432,7 +12432,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
+        // Emit mip 0 for image UAVs too (matching DXC); an undef mip operand
+        // can be folded to zero dimensions by downstream shader converters (#4979).
+        let mip = if image.is_some() {
             self.s.m.i32(0)
         } else {
             self.s.m.undef(i32t)
@@ -17350,8 +17352,10 @@ impl<'a> Lower<'a> {
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
             let h = self.handle(site, src, false, props)?;
+            // Emit mip 0 for image UAVs too (matching DXC); an undef mip operand
+            // can be folded to zero dimensions by downstream shader converters (#4979).
             let mip = if uav {
-                self.s.m.undef(self.s.t.i32)
+                self.s.m.i32(0)
             } else {
                 addr_val(self, 0)?
             };
@@ -21069,6 +21073,184 @@ pub(in crate::emit) mod int_image_load_tests {
             }
         });
         ands
+    }
+
+    #[test]
+    fn image_uav_get_dimensions_passes_mip_zero_not_undef() {
+        let lower_uav_cs = |wave64: bool, image_inst: [u32; 2], body: &[u32]| -> Vec<u8> {
+            // s0..s3: root constants -> v1..v4
+            // s4: UAV output buffer table -> s[8:11]
+            // s6: UAV 2D image table      -> s[16:23]
+            let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.extend_from_slice(&s_load_dwordx8(16, 6));
+            for i in 0..4u8 {
+                words.push(vop1(0x001, i + 1, i as u16));
+            }
+            words.extend_from_slice(&image_inst);
+            words.extend_from_slice(body);
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 6,
+                        slot: 2,
+                    },
+                ],
+                used: vec![
+                    UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 8,
+                        user_data: 6,
+                        slot: 2,
+                    },
+                ],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 7 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+            .dxil
+        };
+
+        // Helper: verify dx.op.getDimensions is emitted and its mip operand is constant i32 0,
+        // never CST_CODE_UNDEF (code 3 in CONSTANTS_BLOCK).
+        let assert_get_dimensions_mip_zero = |dxil: &[u8], label: &str| {
+            let mut globals_and_funcs = 0u64;
+            let mut consts: Vec<(u64, Option<i64>)> = Vec::new();
+            let mut is_i32 = Vec::new();
+            let mut cur_ty = 0u64;
+            let mut get_dims_fn_id: Option<u64> = None;
+            let mut next_val_id = 0u64;
+            let mut calls: Vec<(u64, u64)> = Vec::new();
+
+            dxil_records(dxil, |blk, code, ops| match (blk, code) {
+                // NUMENTRY and STRUCT_NAME do not allocate type IDs.
+                (Some(17), 1 | 19) => {}
+                (Some(17), kind) => is_i32.push(kind == 7 && ops == [32]),
+                // MODULE_BLOCK: GLOBALVAR (7) and FUNCTION (8) occupy value IDs before constants.
+                (Some(8), 7 | 8) => globals_and_funcs += 1,
+                // VALUE_SYMTAB_BLOCK: ENTRY (1) = [val_id, name_bytes...]
+                (Some(14), 1) if ops.len() > 1 => {
+                    let name: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                    if name == "dx.op.getDimensions" {
+                        get_dims_fn_id = Some(ops[0]);
+                    }
+                }
+                // CONSTANTS_BLOCK: SETTYPE (1), UNDEF (3), INTEGER (4)
+                (Some(11), 1) => cur_ty = ops[0],
+                (Some(11), 3) => consts.push((cur_ty, None)),
+                (Some(11), 4) => {
+                    let raw = ops[0];
+                    let val = if raw & 1 == 0 { (raw >> 1) as i64 } else { -((raw >> 1) as i64) - 1 };
+                    consts.push((cur_ty, Some(val)));
+                }
+                (Some(11), _) => consts.push((cur_ty, None)),
+                // FUNCTION_BLOCK: track instruction value IDs; CALL is code 34.
+                (Some(12), 1) => {
+                    // DECLAREBLOCKS resets the function's first instruction value ID.
+                    next_val_id = globals_and_funcs + consts.len() as u64;
+                }
+                (Some(12), 34) => {
+                    // INST_CALL: [attr, cconv, fnty, fn_rel, arg0_rel (op=72), handle_rel, mip_rel]
+                    if let (Some(&fn_rel), Some(&mip_rel)) = (ops.get(3), ops.last()) {
+                        let fn_id = next_val_id.wrapping_sub(fn_rel);
+                        let mip_id = next_val_id.wrapping_sub(mip_rel);
+                        calls.push((fn_id, mip_id));
+                    }
+                    next_val_id += 1;
+                }
+                // Void instructions do not produce a value ID:
+                // RET (10), BR (11), SWITCH (12), UNREACHABLE (15), STORE (24/44).
+                (Some(12), 10 | 11 | 12 | 15 | 24 | 44) => {}
+                (Some(12), _) => next_val_id += 1,
+                _ => {}
+            });
+            let target = get_dims_fn_id
+                .unwrap_or_else(|| panic!("{label}: expected dx.op.getDimensions in symtab"));
+            let mut checked_calls = 0usize;
+            for (fn_id, mip_id) in calls {
+                if fn_id == target {
+                    let idx = (mip_id - globals_and_funcs) as usize;
+                    assert!(is_i32[consts[idx].0 as usize], "{label}: expected i32 mip");
+                    assert_eq!(
+                        consts[idx].1,
+                        Some(0),
+                        "{label}: image UAV getDimensions must pass mip i32 0, not undef"
+                    );
+                    checked_calls += 1;
+                }
+            }
+            assert!(checked_calls >= 1, "{label}: expected at least one dx.op.getDimensions call");
+        };
+
+        for wave64 in [false, true] {
+            // 1. T# descriptor reconstruction (`descriptor_data`): read descriptor dword s17 as data.
+            let dxil_tsharp = lower_uav_cs(wave64, image_load_2d(5, 1, 16, 1), &[vop1(0x001, 0, 17)]);
+            assert_get_dimensions_mip_zero(&dxil_tsharp, "descriptor_data T# reconstruction");
+
+            // 2. Direct `image_get_resinfo` on an image UAV (`image()` op 72).
+            // image_get_resinfo v5, v1, s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D
+            let resinfo = [0x3C << 26 | 0x0E << 18 | 0x1 << 8 | 1 << 3, ((16 >> 2) & 0x1F) << 16 | 5 << 8 | 1];
+            let dxil_resinfo = lower_uav_cs(wave64, resinfo, &[vop1(0x001, 0, 256 + 5)]);
+            assert_get_dimensions_mip_zero(&dxil_resinfo, "image_get_resinfo on image UAV");
+        }
     }
 
     /// A pixel program that writes its lane's own number to its target, as a
