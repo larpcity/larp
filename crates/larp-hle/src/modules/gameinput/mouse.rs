@@ -156,6 +156,10 @@ static LMB_MELEE: AtomicBool = AtomicBool::new(false);
 static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
 /// Aiming a weapon on foot now (set by `mnk_pad`).
 static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
+/// True while the current hold of the vehicle radio key started without `LB` held
+/// (and while vehicle overrides were active), keeping D-pad Left latched so opening
+/// or stepping stations with `Q` + `Tab` does not cut the radio wheel off (#3173).
+static RADIO_WHEEL_LATCH: AtomicBool = AtomicBool::new(false);
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 const DEFAULT_WALK_SCALE: f32 = 0.4;
@@ -2404,6 +2408,7 @@ pub(super) fn discard_motion() {
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
+    RADIO_WHEEL_LATCH.store(false, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     crate::mousehook::clear_motion();
@@ -3570,6 +3575,34 @@ fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
         .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
 }
 
+/// Whether keyboard driving overrides stay active (driver seat and not in a pause/shop menu).
+fn driving_active(
+    keyboard_driving: bool,
+    seat: crate::vehicle::Seat,
+    hud_menu: crate::mousehook::HudMenuState,
+) -> bool {
+    keyboard_driving && !hud_menu.blocks_vehicle_overrides() && seat == crate::vehicle::Seat::Driver
+}
+
+/// Tracks whether a driving radio-key hold (`Q` -> D-pad Left) started without `LB` held,
+/// keeping D-pad Left latched across subsequent `Tab` (`LB`) presses until `Q` is released
+/// or driving overrides yield (#3173).
+fn advance_radio_latch(
+    latched: &mut bool,
+    driving: bool,
+    radio_held: bool,
+    lb_held: bool,
+) -> bool {
+    if !driving || !radio_held {
+        *latched = false;
+        return false;
+    }
+    if !*latched && !lb_held {
+        *latched = true;
+    }
+    *latched
+}
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -3578,11 +3611,26 @@ fn eval_buttons(
     cinematic: bool,
     direct_active: bool,
 ) -> u32 {
+    eval_buttons_latched(cfg, keys, mb, driving, cinematic, false, direct_active)
+}
+
+fn eval_buttons_latched(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    driving: bool,
+    cinematic: bool,
+    radio_latched: bool,
+    direct_active: bool,
+) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     // While the weapon / item wheel key (LB, Tab) is held they keep their on-foot action
     // there too: the wheel's "next panel" prompt is RB (Q), which the radio key would
     // otherwise turn into D-pad Left, so Tab + Q could not switch panels on a bike or in a car.
+    // Exception: when the radio key was pressed before LB (`radio_latched`), keep D-pad Left
+    // latched so `Q` -> `Tab` in the radio wheel keeps stepping stations (#3173).
     let in_vehicle = driving && !lb_key_held(cfg, keys, mb);
+    let radio_active = in_vehicle || (driving && radio_latched);
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
@@ -3599,11 +3647,10 @@ fn eval_buttons(
         .filter(|&&(vk, _)| {
             !(lean_active && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
-                // Horn / radio keys do that, not their on-foot action, at the wheel.
+                // Horn / radio / headlights keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
-                    && (cfg.horn_vks.contains(&vk)
-                        || cfg.radio_vks.contains(&vk)
-                        || cfg.headlights_vks.contains(&vk)))
+                    && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
+                && !(radio_active && cfg.radio_vks.contains(&vk))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
@@ -3611,13 +3658,13 @@ fn eval_buttons(
         if any_bound_vk_held(keys, mb, &cfg.horn_vks) {
             buttons |= LEFT_STICK;
         }
-        // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
-        if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
-            buttons |= LEFT;
-        }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
             buttons |= X;
         }
+    }
+    // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
+    if radio_active && any_bound_vk_held(keys, mb, &cfg.radio_vks) {
+        buttons |= LEFT;
     }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
         buttons |= A;
@@ -3648,9 +3695,8 @@ fn eval_buttons(
             .any(|vks| vks.contains(&vk))
             || is_move_vk(cfg, vk)
             || (in_vehicle
-                && (cfg.horn_vks.contains(&vk)
-                    || cfg.radio_vks.contains(&vk)
-                    || cfg.headlights_vks.contains(&vk)))
+                && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
+            || (radio_active && cfg.radio_vks.contains(&vk))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -3984,7 +4030,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let map_open = crate::mapmouse::is_map_active();
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
-    let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
+    let (wheel_open, hud_menu) = crate::mousehook::refresh_hud_state_cache();
 
     let mb = polled_mouse_buttons(captured);
 
@@ -3995,8 +4041,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         crate::vehicle::Seat::None
     };
-    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
-    let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
+    let driving = driving_active(crate::vehicle::keyboard_driving(), seat, hud_menu);
+    let flying = !hud_menu.blocks_vehicle_overrides()
+        && cfg.flight.any()
+        && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
     // Right-Stick mouse hold (default Alt) and puzzle drag (`left_stick_drag` / `right_stick_drag`):
@@ -4015,10 +4063,18 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    let lb_held = lb_key_held(&cfg, keys, mb);
+    let radio_held = any_bound_vk_held(keys, mb, &cfg.radio_vks);
+    let radio_latched = {
+        let mut latched = RADIO_WHEEL_LATCH.load(Ordering::Relaxed);
+        let active = advance_radio_latch(&mut latched, driving, radio_held, lb_held);
+        RADIO_WHEEL_LATCH.store(latched, Ordering::Relaxed);
+        active
+    };
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons_latched(&cfg, keys, mb, driving, cinematic, radio_latched, direct_active)
     };
 
     let wheel = wheel_press();
@@ -6939,6 +6995,105 @@ mod tests {
         assert_eq!(wheel_scroll_buttons(-1, false, true), RIGHT);
         assert_eq!(wheel_scroll_buttons(1, true, true), LEFT_SHOULDER);
         assert_eq!(wheel_scroll_buttons(-1, true, true), RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn driving_active_yields_when_menu_or_shop_is_open() {
+        use crate::mousehook::HudMenuState;
+        use crate::vehicle::Seat;
+
+        assert!(driving_active(true, Seat::Driver, HudMenuState::Closed));
+        assert!(driving_active(true, Seat::Driver, HudMenuState::Unavailable));
+        assert!(!driving_active(true, Seat::Driver, HudMenuState::Open));
+        assert!(!driving_active(true, Seat::Driver, HudMenuState::Unknown));
+        assert!(!driving_active(false, Seat::Driver, HudMenuState::Closed));
+        assert!(!driving_active(true, Seat::None, HudMenuState::Closed));
+    }
+
+    #[test]
+    fn radio_latch_composes_with_lb_gate_and_drops_on_unknown_hud_mid_hold() {
+        use crate::mousehook::HudMenuState;
+        use crate::vehicle::Seat;
+
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let mut latched = false;
+
+        // 1. Q pressed first while driving -> latches active, emits D-pad Left.
+        let r1 = advance_radio_latch(
+            &mut latched,
+            driving_active(true, Seat::Driver, HudMenuState::Closed),
+            true,
+            false,
+        );
+        assert!(latched && r1);
+        assert_eq!(
+            eval_buttons_latched(&b, &[ks(b'Q')], 0, true, false, r1, false),
+            LEFT,
+        );
+
+        // 2. Pressing Tab (LB) while Q stays held keeps D-pad Left latched so Tab + Q steps the wheel.
+        let r2 = advance_radio_latch(
+            &mut latched,
+            driving_active(true, Seat::Driver, HudMenuState::Closed),
+            true,
+            true,
+        );
+        assert!(latched && r2);
+        assert_eq!(
+            eval_buttons_latched(&b, &[ks(0x09), ks(b'Q')], 0, true, false, r2, false),
+            LEFT | LEFT_SHOULDER,
+        );
+
+        // 3. Releasing Q clears the latch.
+        let r3 = advance_radio_latch(
+            &mut latched,
+            driving_active(true, Seat::Driver, HudMenuState::Closed),
+            false,
+            true,
+        );
+        assert!(!latched && !r3);
+
+        // 4. Holding Tab (LB) first, then pressing Q composes with upstream lb_key_held() -> RB.
+        let r4 = advance_radio_latch(
+            &mut latched,
+            driving_active(true, Seat::Driver, HudMenuState::Closed),
+            true,
+            true,
+        );
+        assert!(!latched && !r4);
+        assert_eq!(
+            eval_buttons_latched(&b, &[ks(0x09), ks(b'Q')], 0, true, false, r4, false),
+            LEFT_SHOULDER | RIGHT_SHOULDER,
+        );
+
+        // 5. Q-first hold gets interrupted mid-hold by HudMenuState::Unknown (e.g. pause/loading transition):
+        //    latch clears immediately and yields vehicle override.
+        assert!(advance_radio_latch(
+            &mut latched,
+            driving_active(true, Seat::Driver, HudMenuState::Closed),
+            true,
+            false,
+        ));
+        let d_unknown = driving_active(true, Seat::Driver, HudMenuState::Unknown);
+        assert!(!d_unknown);
+        let r5 = advance_radio_latch(&mut latched, d_unknown, true, true);
+        assert!(!latched && !r5);
+
+        // 6. Returning to HudMenuState::Closed while Tab + Q are still held must NOT re-latch.
+        let d_closed = driving_active(true, Seat::Driver, HudMenuState::Closed);
+        assert!(d_closed);
+        let r6 = advance_radio_latch(&mut latched, d_closed, true, true);
+        assert!(!latched && !r6);
+        assert_eq!(
+            eval_buttons_latched(&b, &[ks(0x09), ks(b'Q')], 0, true, false, r6, false),
+            LEFT_SHOULDER | RIGHT_SHOULDER,
+        );
+
+        // 7. discard_motion clears RADIO_WHEEL_LATCH.
+        RADIO_WHEEL_LATCH.store(true, Ordering::Relaxed);
+        discard_motion();
+        assert!(!RADIO_WHEEL_LATCH.load(Ordering::Relaxed));
     }
 
     #[test]
