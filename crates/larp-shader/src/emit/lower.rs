@@ -21077,7 +21077,7 @@ pub(in crate::emit) mod int_image_load_tests {
 
     #[test]
     fn image_uav_get_dimensions_passes_mip_zero_not_undef() {
-        let lower_uav_cs = |image_inst: [u32; 2], body: &[u32]| -> Vec<u8> {
+        let lower_uav_cs = |wave64: bool, image_inst: [u32; 2], body: &[u32]| -> Vec<u8> {
             // s0..s3: root constants -> v1..v4
             // s4: UAV output buffer table -> s[8:11]
             // s6: UAV 2D image table      -> s[16:23]
@@ -21093,7 +21093,7 @@ pub(in crate::emit) mod int_image_load_tests {
             words.push(S_ENDPGM);
             let native = NativeProgram {
                 stage: HwStage::Cs,
-                wave64: false,
+                wave64,
                 vgprs: 8,
                 layout: vec![
                     RootParam {
@@ -21174,12 +21174,16 @@ pub(in crate::emit) mod int_image_load_tests {
         let assert_get_dimensions_mip_zero = |dxil: &[u8], label: &str| {
             let mut globals_and_funcs = 0u64;
             let mut consts: Vec<(u64, Option<i64>)> = Vec::new();
+            let mut is_i32 = Vec::new();
             let mut cur_ty = 0u64;
             let mut get_dims_fn_id: Option<u64> = None;
             let mut next_val_id = 0u64;
             let mut calls: Vec<(u64, u64)> = Vec::new();
 
             dxil_records(dxil, |blk, code, ops| match (blk, code) {
+                // NUMENTRY and STRUCT_NAME do not allocate type IDs.
+                (Some(17), 1 | 19) => {}
+                (Some(17), kind) => is_i32.push(kind == 7 && ops == [32]),
                 // MODULE_BLOCK: GLOBALVAR (7) and FUNCTION (8) occupy value IDs before constants.
                 (Some(8), 7 | 8) => globals_and_funcs += 1,
                 // VALUE_SYMTAB_BLOCK: ENTRY (1) = [val_id, name_bytes...]
@@ -21224,6 +21228,7 @@ pub(in crate::emit) mod int_image_load_tests {
             for (fn_id, mip_id) in calls {
                 if fn_id == target {
                     let idx = (mip_id - globals_and_funcs) as usize;
+                    assert!(is_i32[consts[idx].0 as usize], "{label}: expected i32 mip");
                     assert_eq!(
                         consts[idx].1,
                         Some(0),
@@ -21235,15 +21240,17 @@ pub(in crate::emit) mod int_image_load_tests {
             assert!(checked_calls >= 1, "{label}: expected at least one dx.op.getDimensions call");
         };
 
-        // 1. T# descriptor reconstruction (`descriptor_data`): read descriptor dword s17 as data.
-        let dxil_tsharp = lower_uav_cs(image_load_2d(5, 1, 16, 1), &[vop1(0x001, 0, 17)]);
-        assert_get_dimensions_mip_zero(&dxil_tsharp, "descriptor_data T# reconstruction");
+        for wave64 in [false, true] {
+            // 1. T# descriptor reconstruction (`descriptor_data`): read descriptor dword s17 as data.
+            let dxil_tsharp = lower_uav_cs(wave64, image_load_2d(5, 1, 16, 1), &[vop1(0x001, 0, 17)]);
+            assert_get_dimensions_mip_zero(&dxil_tsharp, "descriptor_data T# reconstruction");
 
-        // 2. Direct `image_get_resinfo` on an image UAV (`image()` op 72).
-        // image_get_resinfo v5, v1, s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D
-        let resinfo = [0x3C << 26 | 0x0E << 18 | 0x1 << 8 | 1 << 3, ((16 >> 2) & 0x1F) << 16 | 5 << 8 | 1];
-        let dxil_resinfo = lower_uav_cs(resinfo, &[vop1(0x001, 0, 256 + 5)]);
-        assert_get_dimensions_mip_zero(&dxil_resinfo, "image_get_resinfo on image UAV");
+            // 2. Direct `image_get_resinfo` on an image UAV (`image()` op 72).
+            // image_get_resinfo v5, v1, s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D
+            let resinfo = [0x3C << 26 | 0x0E << 18 | 0x1 << 8 | 1 << 3, ((16 >> 2) & 0x1F) << 16 | 5 << 8 | 1];
+            let dxil_resinfo = lower_uav_cs(wave64, resinfo, &[vop1(0x001, 0, 256 + 5)]);
+            assert_get_dimensions_mip_zero(&dxil_resinfo, "image_get_resinfo on image UAV");
+        }
     }
 
     /// A pixel program that writes its lane's own number to its target, as a
