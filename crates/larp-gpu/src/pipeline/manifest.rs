@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 36] = [
+const RUNTIME_ONLY: [&str; 37] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -100,6 +100,7 @@ const RUNTIME_ONLY: [&str; 36] = [
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
+    "LARP_SMOOTH_STEERING",
     // The view-age switch (`texevents`): whether a streamed texture's view
     // is made ahead and its slot held, or the young ones only counted. It
     // is read at record time and reaches no pipeline's description, so an
