@@ -69,17 +69,17 @@ fn opacity_of(value: &str) -> u8 {
     value.trim().parse::<u32>().map_or(50, |p| p.min(100) as u8)
 }
 
-fn off(value: &str) -> bool {
-    matches!(value.trim(), "0" | "off" | "false")
-}
-
 fn hidden() -> u32 {
     let h = HIDDEN.load(Ordering::Acquire);
     if h != UNREAD {
         return h;
     }
     let read = PARTS.iter().fold(0, |acc, (part, key)| match var(key) {
-        Some(v) if off(&v) => acc | 1 << *part as u32,
+        Some(v)
+            if larp_core::switch::match_word(&v, &["0", "off", "false", "no"]).is_some() =>
+        {
+            acc | 1 << *part as u32
+        }
         _ => acc,
     });
     let _ = HIDDEN.compare_exchange(UNREAD, read, Ordering::AcqRel, Ordering::Acquire);
@@ -140,7 +140,17 @@ pub fn set(key: &str, value: &str) -> bool {
             let Some(&(part, _)) = PARTS.iter().find(|(_, k)| *k == key) else { return false };
             let bit = 1 << part as u32;
             let now = hidden();
-            let _ = HIDDEN.compare_exchange(now, if off(value) { now | bit } else { now & !bit }, Ordering::AcqRel, Ordering::Acquire);
+            let hide = larp_core::switch::match_word(
+                value,
+                &["0", "off", "false", "no"],
+            )
+            .is_some();
+            let _ = HIDDEN.compare_exchange(
+                now,
+                if hide { now | bit } else { now & !bit },
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
     true
@@ -154,4 +164,26 @@ pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32
     let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
     let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
     (x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn panel_off_words_are_case_insensitive() {
+        for value in [
+            "0", "off", "OFF", "Off", "oFf", " off ", "false", "FALSE", "False", "fAlSe",
+            "no", "NO", "No", "nO",
+        ] {
+            assert!(
+                larp_core::switch::match_word(value, &["0", "off", "false", "no"]).is_some(),
+                "{value:?} should hide the part"
+            );
+        }
+        for value in ["", "1", "on", "true", "yes"] {
+            assert!(
+                larp_core::switch::match_word(value, &["0", "off", "false", "no"]).is_none(),
+                "{value:?} should show the part"
+            );
+        }
+    }
 }
