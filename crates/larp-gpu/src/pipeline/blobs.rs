@@ -123,11 +123,38 @@ const RETAINED_MB_DEFAULT: u64 = 1024;
 /// (`LARP_PIPELINE_BLOBS_MEMORY_MB`, [`RETAINED_MB_DEFAULT`] if unset or
 /// not a number; 0 retains none). Unbounded, a run of 94,000 pipelines
 /// kept 4.9 GB of blobs it would mostly never read again.
+///
+/// No upper bound is documented for an explicit value, and the
+/// `saturating_mul` this already had makes an enormous one saturate to
+/// `u64::MAX` bytes -- effectively unbounded, which the explicit value
+/// asked for. Parsed as `u128` and capped there, so such a value past
+/// `u64` megabytes saturates the same way instead of reading as the
+/// default.
 fn retained_cap(value: Option<&str>) -> u64 {
-    value
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(RETAINED_MB_DEFAULT)
-        .saturating_mul(1 << 20)
+    let mb = value
+        .and_then(parse_saturating_u128)
+        .unwrap_or(u128::from(RETAINED_MB_DEFAULT));
+    mb.saturating_mul(1 << 20).min(u128::from(u64::MAX)) as u64
+}
+
+/// A non-negative decimal integer, saturating at `u128::MAX`: a positive
+/// value past the width is still an enormous value (it saturates the cap
+/// above), not malformed input. Malformed (empty, negative, non-digit)
+/// reads as `None`, so the caller falls back to its default.
+fn parse_saturating_u128(raw: &str) -> Option<u128> {
+    let v = raw.trim();
+    let v = v.strip_prefix('+').unwrap_or(v);
+    if v.is_empty() {
+        return None;
+    }
+    let mut acc: u128 = 0;
+    for b in v.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.saturating_mul(10).saturating_add(u128::from(b - b'0'));
+    }
+    Some(acc)
 }
 
 fn retained_cap_now() -> u64 {
