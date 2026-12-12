@@ -25,6 +25,8 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+pub(crate) mod actions;
+mod connection;
 mod haptics;
 mod taps;
 mod playstation;
@@ -32,6 +34,46 @@ mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+
+/// # Safety
+/// `base` must be the mapped image identified by `hash`, before its threads start.
+pub unsafe fn install_actions(hash: &str, base: usize) -> Result<(), String> {
+    // SAFETY: startup supplies the mapped title image and its original hash.
+    unsafe { actions::install(hash, base)?; }
+    if mouse::direct_actions_active() {
+        // SAFETY: the direct-action installer accepted the identified image before title startup.
+        unsafe { connection::install(base)?; }
+    }
+    Ok(())
+}
+
+pub fn action_prompt_bindings() -> Vec<(u32, Vec<u32>)> { actions::prompt_bindings() }
+
+pub(crate) fn map_mouse_input(vk: Option<u8>, wheel: i32, norm: [f32; 2]) {
+    actions::map_mouse_input(vk, wheel, norm);
+}
+
+pub(crate) fn relative_look_counts(dx: f32, dy: f32) -> [f32; 2] {
+    if mouse::direct_actions_active() { actions::camera_motion(dx, dy) } else { [dx, dy] }
+}
+
+pub fn keyboard_prompts_active() -> bool {
+    mouse::direct_actions_active() && mouse::mnk_enabled()
+        && action_keyboard_prompt_device(last_input())
+}
+
+fn action_keyboard_prompt_device(last: Option<LastInput>) -> bool {
+    matches!(last, None | Some(LastInput::KeyboardMouse))
+}
+
+#[test]
+fn action_prompt_device_follows_last_input_without_timing_out() {
+    assert!(action_keyboard_prompt_device(None));
+    assert!(action_keyboard_prompt_device(Some(LastInput::KeyboardMouse)));
+    assert!(!action_keyboard_prompt_device(Some(LastInput::Pad)));
+    assert!(!action_keyboard_prompt_device(Some(LastInput::PlayStationPad)));
+    assert!(action_keyboard_prompt_device(Some(LastInput::KeyboardMouse)));
+}
 #[cfg(any(windows, test))]
 mod touchpad;
 
@@ -331,7 +373,7 @@ impl PadActivity {
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
             mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
-            mouse::ControlsMode::Mnk => true,
+            mouse::ControlsMode::Mnk | mouse::ControlsMode::Direct => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
         }
@@ -369,7 +411,7 @@ fn a_late_pad_sample_cannot_shorten_an_active_burst() {
 #[cfg(test)]
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
-    use mouse::ControlsMode::{Auto, Mnk, Pad};
+    use mouse::ControlsMode::{Auto, Direct, Mnk, Pad};
     let activity = PadActivity::new();
     let pressed = PadState { buttons: A, ..Default::default() };
     assert!(!activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10));
@@ -377,6 +419,7 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     assert!(activity.observe(0, &pressed, 100));
     assert!(!activity.maps_keys(Auto, true, 101));
     assert!(activity.maps_keys(Mnk, true, 101));
+    assert!(activity.maps_keys(Direct, true, 101));
     // Polling a held, unchanged packet renews its priority.
     assert!(!activity.observe(0, &pressed, 290_100));
     activity.observe(1, &pressed, 300_000);
@@ -518,6 +561,85 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
         right_x: or(pad.right_x, keys.right_x),
         right_y: or(pad.right_y, keys.right_y),
     }
+}
+
+fn with_puzzle_keys(pad: PadState, keys: &PadState, puzzle: bool) -> PadState {
+    let mut result = with_keys(pad, keys);
+    if puzzle {
+        if pad.left_x.hypot(pad.left_y) > 0.25 { (result.left_x, result.left_y) = (pad.left_x, pad.left_y); }
+        if pad.right_x.hypot(pad.right_y) > 0.25 { (result.right_x, result.right_y) = (pad.right_x, pad.right_y); }
+    }
+    result
+}
+
+fn apply_puzzle_sticks(pad: &mut PadState, stick: PadState, mode: mouse::PuzzleMode) {
+    if mode != mouse::PuzzleMode::None {
+        pad.left_x = stick.left_x;
+        pad.left_y = stick.left_y;
+        pad.right_x = stick.right_x;
+        pad.right_y = stick.right_y;
+    }
+}
+
+#[test]
+fn puzzle_mouse_sticks_do_not_discard_physical_buttons_or_triggers() {
+    let physical = PadState { buttons: A, right_trigger: 0.7, ..PadState::default() };
+    let mut keys = PadState { left_x: 1.0, right_y: 1.0, ..PadState::default() };
+    let stick = PadState { left_x: -0.5, left_y: 0.25, right_x: 0.5, right_y: 0.25, ..PadState::default() };
+    apply_puzzle_sticks(&mut keys, stick, mouse::PuzzleMode::Both);
+    let output = with_keys(physical, &keys);
+    assert_eq!(output, PadState { buttons: A, right_trigger: 0.7, ..stick });
+    apply_puzzle_sticks(&mut keys, PadState::default(), mouse::PuzzleMode::None);
+    assert_eq!(keys, stick);
+    assert_eq!(with_keys(physical, &PadState::default()), physical);
+    let physical = PadState { right_x: -0.8, right_y: 0.4, ..physical };
+    let output = with_puzzle_keys(physical, &keys, true);
+    assert_eq!((output.right_x, output.right_y), (physical.right_x, physical.right_y));
+    assert_eq!((output.left_x, output.left_y), (stick.left_x, stick.left_y));
+    assert_eq!(with_puzzle_keys(physical, &keys, false), with_keys(physical, &keys));
+}
+
+#[test]
+fn mapped_right_trigger_preserves_other_controller_inputs() {
+    let physical = PadState {
+        buttons: A | LEFT_SHOULDER,
+        left_trigger: 0.7,
+        right_trigger: 0.3,
+        left_x: -0.4,
+        left_y: 0.5,
+        right_x: 0.6,
+        right_y: -0.2,
+    };
+    let mapped = PadState { right_trigger: 1.0, ..PadState::default() };
+    let combined = with_keys(physical, &mapped);
+    assert_eq!(combined, PadState { right_trigger: 1.0, ..physical });
+    assert_eq!(with_keys(physical, &PadState::default()), physical);
+}
+
+#[test]
+fn mapped_controls_leave_unrelated_pad_inputs_and_release_back_to_physical_values() {
+    let physical = PadState {
+        buttons: A | B,
+        left_trigger: 0.4,
+        right_trigger: 0.6,
+        left_x: -0.5,
+        left_y: 0.7,
+        right_x: 0.2,
+        right_y: -0.3,
+    };
+    let mapped = PadState {
+        buttons: X,
+        right_trigger: 1.0,
+        left_x: 1.0,
+        ..PadState::default()
+    };
+    assert_eq!(with_keys(physical, &mapped), PadState {
+        buttons: A | B | X,
+        right_trigger: 1.0,
+        left_x: 1.0,
+        ..physical
+    });
+    assert_eq!(with_keys(physical, &PadState::default()), physical);
 }
 
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
@@ -966,6 +1088,7 @@ struct Slot {
 struct State {
     mapped: bool,
     taps: [taps::Taps; FALLBACK + 1],
+    puzzle: mouse::PuzzleStick,
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -1022,6 +1145,7 @@ impl Hub {
             state: Mutex::new(State {
                 mapped: true,
                 taps: Default::default(),
+                puzzle: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -1171,8 +1295,29 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let direct = mouse::direct_actions_active();
+        if direct { actions::publish(&keys, mapped && mouse::mnk_enabled()); }
+        let typed = if mapped && direct {
+            let buttons = mouse::action_buttons();
+            let enabled = mouse::mnk_enabled();
+            let seat = if enabled { crate::vehicle::seat() } else { crate::vehicle::Seat::None };
+            let audio = enabled && actions::vehicle_audio_active();
+            let puzzle = if enabled && mouse::mouse_captured() { actions::puzzle_mode() } else { mouse::PuzzleMode::None };
+            let wheel_active = enabled && puzzle == mouse::PuzzleMode::None && !audio && (crate::mousehook::refresh_radial_wheel_cache() || actions::wheel_opening(&keys, buttons, enabled));
+            let radar = enabled && actions::radar_active() && mouse::mouse_captured();
+            let motion = mouse::wheel_pad_motion(wheel_active || radar);
+            let mut pad = actions::direct_pad(&keys, buttons, seat, enabled, wheel_active, motion);
+            let stick = mouse::puzzle_pad(&mut self.puzzle, puzzle);
+            apply_puzzle_sticks(&mut pad, stick, puzzle);
+            if !audio && !wheel_active && !radar && seat != crate::vehicle::Seat::AircraftPilot && mouse::mouse_captured() && !crate::mapmouse::is_map_active()
+                && actions::fire(&keys, buttons, enabled) { pad.right_trigger = 1.0; }
+            pad
+        } else {
+            mouse::puzzle_pad(&mut self.puzzle, mouse::PuzzleMode::None);
+            if mapped { fallback(&keys) } else { PadState::default() }
+        };
         let capture = mapped && mouse::mouse_captured();
+        let puzzle_active = capture && direct && actions::puzzle_mode() != mouse::PuzzleMode::None;
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
@@ -1181,10 +1326,10 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let pad = pad.map(|p| with_puzzle_keys(p, &keys, puzzle_active));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(if direct { Vec::new() } else { keys })), now, &mut events);
         events
     }
 
