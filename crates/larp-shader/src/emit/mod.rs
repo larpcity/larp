@@ -265,8 +265,9 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   from, made once in a block above the loops and branches that use it
 ///   (opt-in; `255` enables it with every established pass).
 ///   512 backward guarded-demand simplification (opt-in; default `127`
-///   keeps it off, `639` enables it with the established passes, `767`
-///   enables all passes).
+///   keeps it off, `639` enables it with the established passes).
+///   1024 masked select elimination (Wave32 only; `1151` enables it with
+///   the established passes, `1791` requests all passes).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
