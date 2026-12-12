@@ -22,6 +22,11 @@ fn position() -> Option<POINT> {
 }
 
 fn is_foreground(hwnd: HWND) -> bool {
+    #[cfg(test)]
+    if let Some(Some(foreground)) = super::with_mock_os(|mock| mock.foreground_hwnd) {
+        return hwnd as usize == foreground;
+    }
+    // SAFETY: GetForegroundWindow has no pointer arguments; hwnd is compared as an opaque handle.
     !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd }
 }
 
@@ -70,13 +75,13 @@ fn owns_cursor(hwnd: HWND) -> bool {
 }
 
 /// The open transition may arrive with no mouse movement or cursor message.
-pub(super) fn restore_for_settings(hwnd: HWND) {
+pub(super) fn restore_client_cursor(hwnd: HWND) {
     if owns_cursor(hwnd) {
         HIDDEN_AT.set(None);
     }
     #[cfg(test)]
     if super::with_mock_os(|mock| {
-        mock.ops.push(super::MockOsOp::RestoreSettingsCursor(hwnd as usize));
+        mock.ops.push(super::MockOsOp::RestoreClientCursor(hwnd as usize));
     })
     .is_some()
     {
@@ -114,9 +119,25 @@ fn apply_gesture(hwnd: HWND, x: i32, y: i32) {
 }
 
 pub(super) fn hide_client_cursor(hwnd: HWND, message: u32, lparam: isize) -> bool {
-    if !super::should_hide_pad_cursor(message, lparam, is_foreground(hwnd)) {
+    if !super::should_hide_play_cursor(
+        message,
+        lparam,
+        is_foreground(hwnd),
+        crate::settings::is_open(),
+        false, // Pad mode does not route mouse messages to the map.
+        super::CURSOR_MANUALLY_RELEASED.load(std::sync::atomic::Ordering::Relaxed),
+    ) {
         return false;
     }
+    #[cfg(test)]
+    if super::with_mock_os(|mock| {
+        mock.ops.push(super::MockOsOp::HideClientCursor(hwnd as usize));
+    })
+    .is_some()
+    {
+        return true;
+    }
+    // SAFETY: a null cursor handle is permitted by SetCursor to hide the pointer.
     unsafe { wm::SetCursor(std::ptr::null_mut()) };
     true
 }
