@@ -41,6 +41,11 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+// The raw switch is not in SWITCHES: with Wave64 it must not split the cache.
+fn wave_key(wave32: bool, barrier_opt: bool) -> [u8; 2] {
+    [u8::from(wave32), u8::from(wave32 && barrier_opt)]
+}
+
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
@@ -78,8 +83,11 @@ fn build() -> &'static [u8; 32] {
         // `SWITCHES` below see only what the environment says. And the
         // NVIDIA float forms (`LARP_HOST_FLOAT`), which are 0 on any other
         // host.
+        hash.update(&wave_key(
+            larp_shader::emit::host_uses_wave32(),
+            larp_shader::emit::w32_barrier_opt(),
+        ));
         hash.update(&[
-            u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::heap_first_lane_enabled()),
             u8::from(larp_shader::emit::coherent_views_enabled()),
@@ -454,6 +462,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
     })
+}
+
+#[test]
+fn w32_barrier_opt_cache_key_matches_on_wave64_and_splits_on_wave32() {
+    assert!(!larp_shader::SWITCHES.contains(&"LARP_W32_BARRIER_OPT"));
+    assert_eq!(wave_key(false, false), wave_key(false, true));
+    assert_ne!(wave_key(true, false), wave_key(true, true));
+    assert_ne!(wave_key(true, false), wave_key(false, false));
 }
 
 #[cfg(test)]

@@ -185,6 +185,38 @@ pub fn loop_report() -> bool {
     })
 }
 
+fn w32_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_W32_BARRIER_OPT", value) == Some(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_W32_BARRIER_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_W32_BARRIER_OPT` (opt-in, default off / `0`; `1`/`on`/`true`/`yes` enables):
+/// compiler-level Wave32 dead `barrier(9)` and redundant LDS synchronization
+/// elimination (intra-block covered/RAR/dead-tail TGSM barriers in
+/// `bitcode::opt::BARRIERS`, same-constant full-word `ds_write` and identical
+/// returnless commutative atomic run coalescing in `lds_left_out`, and
+/// uniform `v_readfirstlane_b32` elision).
+/// Gated on [`host_uses_wave32`]: always returns `false` on Wave64 / non-Wave32
+/// hosts even when `LARP_W32_BARRIER_OPT=1` is set.
+/// Keyed in the shader cache via the effective activation bit in
+/// `shader_cache::build` (not via raw `crate::SWITCHES`, so Wave64 hosts with
+/// `LARP_W32_BARRIER_OPT=1` keep the same cache key as unset).
+pub fn w32_barrier_opt() -> bool {
+    if !host_uses_wave32() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_BARRIER_OPT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| w32_requested(std::env::var_os("LARP_W32_BARRIER_OPT").as_deref()))
+}
+
 /// Whether the translator switches made for AMD's Windows driver alone are on by default
 /// on native Windows: `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES` (every vendor),
 /// `LARP_HEAP_FIRST_LANE` and `LARP_NO_LIVE_QUADS` (AMD cards). Off: they change the
@@ -2394,5 +2426,52 @@ mod widen_tests {
             !super::barrier_in_wide(&p, &st, &wide),
             "acyclic post-dominator q=2 -> exit must not refuse widening",
         );
+    }
+}
+
+#[cfg(test)]
+mod w32_switch_tests {
+    use super::*;
+
+    #[test]
+    fn w32_barrier_opt_defaults_off_and_honors_enable_values() {
+        assert!(!w32_requested(None));
+        assert!(!w32_requested(Some("".as_ref())));
+        assert!(!w32_requested(Some("0".as_ref())));
+        assert!(!w32_requested(Some("off".as_ref())));
+        assert!(!w32_requested(Some("FALSE".as_ref())));
+        assert!(!w32_requested(Some(" no ".as_ref())));
+        assert!(!w32_requested(Some("invalid".as_ref())));
+        assert!(w32_requested(Some("1".as_ref())));
+        assert!(w32_requested(Some("on".as_ref())));
+        assert!(w32_requested(Some("TRUE".as_ref())));
+        assert!(w32_requested(Some(" yes ".as_ref())));
+
+        struct Reset(Option<bool>, Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_W32_BARRIER_OPT.set(self.0);
+                lower::TEST_HOST_WAVE32.set(self.1);
+            }
+        }
+        let _guard = Reset(TEST_W32_BARRIER_OPT.get(), lower::TEST_HOST_WAVE32.get());
+
+        // On Wave32 hosts, the switch honors false/true.
+        lower::TEST_HOST_WAVE32.set(Some(true));
+        TEST_W32_BARRIER_OPT.set(Some(false));
+        assert!(!w32_barrier_opt());
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        assert!(w32_barrier_opt());
+
+        // On Wave64 hosts, the pass stays disabled even when opted in.
+        lower::TEST_HOST_WAVE32.set(Some(false));
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        assert!(!w32_barrier_opt());
+        TEST_W32_BARRIER_OPT.set(Some(false));
+        assert!(!w32_barrier_opt());
+
+        // Raw env var must not be hashed unconditionally via crate::SWITCHES;
+        // shader_cache::build hashes the effective w32_barrier_opt() bit instead.
+        assert!(!crate::SWITCHES.contains(&"LARP_W32_BARRIER_OPT"));
     }
 }
