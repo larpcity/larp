@@ -4719,6 +4719,28 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
+/// Whether the runtime device reported native 16-bit shader operations.
+static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_host_native_fp16(supported: bool) {
+    HOST_NATIVE_FP16.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn native_fp16_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_NATIVE_FP16.get() {
+        return enabled;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Relaxed)
+        && *ASKED.get_or_init(|| std::env::var("LARP_FP16_FULL").is_ok_and(|v| v == "1"))
+}
+
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -8115,6 +8137,25 @@ impl<'a> Lower<'a> {
     fn f16_narrow(&mut self, f: V) -> V {
         let rtz = self.float_mode.round16 == Some(3);
         self.f16_bits(f, rtz)
+    }
+
+    fn native_half_bin(&mut self, op: &str, a: V, b: V) -> V {
+        let c = self.cur;
+        let i16 = self.s.m.int(16);
+        let half = self.s.half();
+        let [a, b] = [a, b].map(|bits| {
+            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16);
+            self.s.m.cast(c, Cast::Bitcast, bits, half)
+        });
+        let result = match op {
+            "add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+            "sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+            "subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+            "mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+            _ => unreachable!("a native half binary operation"),
+        };
+        let bits = self.s.m.cast(c, Cast::Bitcast, result, i16);
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
@@ -15809,6 +15850,20 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        // The f32 FMad path rounds twice. Keep that rounding for f16
+        // multiply-adds, where a native half FMad can cross a tie the other way.
+        if native_fp16_enabled()
+            && self.float_mode.round16 == Some(0)
+            && v.omod == 0
+            && !v.clamp
+            && v.abs == 0
+            && v.neg == 0
+            && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
+        {
+            let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+            let result = self.native_half_bin(&name[2..], a, b);
+            return self.write_half(inst, result, guard);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -16102,11 +16157,17 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
+        let native = native_fp16_enabled()
+            && self.float_mode.round16 == Some(0)
+            && !v.clamp
+            && v.neg == 0
+            && v.neg_hi == 0
+            && matches!(op, "add_f16" | "mul_f16");
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
-                if float {
+                if float && !native {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
@@ -16120,7 +16181,9 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if float {
+            let r = if native {
+                self.native_half_bin(op, xs[0], xs[1])
+            } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
@@ -20257,6 +20320,10 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> super::Lowered {
+        lower_image_cs_for_wave(prelude, image, body, false)
+    }
+
+    fn lower_image_cs_for_wave(prelude: &[u32], image: [u32; 2], body: &[u32], wave64: bool) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -20274,7 +20341,7 @@ pub(in crate::emit) mod int_image_load_tests {
 
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 8,
             layout: vec![
                 RootParam {
@@ -20794,6 +20861,54 @@ pub(in crate::emit) mod int_image_load_tests {
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+    }
+
+    #[test]
+    fn native_fp16_add_requires_nearest_even() {
+        fn feature_enabled(dxil: &[u8]) -> bool {
+            let container = crate::dxbc::Container::parse(dxil).unwrap();
+            let features = container.part(crate::dxbc::FourCC(*b"SFI0")).unwrap();
+            u64::from_le_bytes(features.data.try_into().unwrap()) & 0x4_0000 != 0
+        }
+
+        let scalar = [vop1(0x00a, 6, 261), vop2(0x32, 0, 6, 262)];
+        // v_pk_add_f16 v0, v5, v6 with op_sel_hi:[1,1].
+        let packed = [0xcc0f_0000, 0x1802_0d05];
+        for (wave64, host_wave32) in [(false, true), (true, true), (true, false)] {
+            let old_wave = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let old_fp16 = super::TEST_NATIVE_FP16.get();
+            for body in [&scalar, &packed] {
+                for mode in 0..=3 {
+                    let emit = || {
+                        lower_image_cs_for_wave(
+                            &set_mode(2, 2, mode),
+                            image_load_2d(5, 1, 16, 3),
+                            body,
+                            wave64,
+                        )
+                        .dxil
+                    };
+                    super::TEST_NATIVE_FP16.set(Some(false));
+                    let software = emit();
+                    super::TEST_NATIVE_FP16.set(Some(true));
+                    let hardware = emit();
+                    assert!(!feature_enabled(&software));
+                    assert_eq!(feature_enabled(&hardware), mode == 0);
+                    if mode != 0 {
+                        assert_eq!(hardware, software);
+                    }
+
+                    #[cfg(windows)]
+                    if mode == 0 && let Some(path) = std::env::var_os("LARP_DXIL") {
+                        let mut validator = crate::emit::validator::Validator::load(Some(std::path::Path::new(&path)))
+                            .expect("load DXIL validator");
+                        validator.validate(&mut hardware.clone()).expect("validate native FP16");
+                    }
+                }
+            }
+            super::TEST_NATIVE_FP16.set(old_fp16);
+            super::TEST_HOST_WAVE32.set(old_wave);
+        }
     }
 
     const fn hwreg(id: u32, offset: u32, width: u32) -> u32 {
